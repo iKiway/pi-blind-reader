@@ -6,12 +6,18 @@
 namespace {
 constexpr float kTwoPi = 6.28318530718f;
 constexpr size_t kChunkSamples = 256;
+
+float clampUnit(float value) {
+  if (value < 0.0f)
+    return 0.0f;
+  if (value > 1.0f)
+    return 1.0f;
+  return value;
+}
 } // namespace
 
 bool AudioPlayer::begin(uint32_t sampleRate) {
   sampleRate_ = sampleRate;
-
-  // Reihenfolge: bclk, ws (LRCLK), dout (geht an DIN des MAX98357A)
   i2s_.setPins(BoardPins::I2S_BCLK, BoardPins::I2S_LRCLK, BoardPins::I2S_DIN);
 
   initialized_ = i2s_.begin(I2S_MODE_STD, sampleRate_, I2S_DATA_BIT_WIDTH_16BIT,
@@ -19,17 +25,15 @@ bool AudioPlayer::begin(uint32_t sampleRate) {
   return initialized_;
 }
 
+void AudioPlayer::setVolume(float volume) { volume_ = clampUnit(volume); }
+
 void AudioPlayer::playTestTone(float frequencyHz, uint32_t durationMs,
                                float amplitude) {
   if (!initialized_) {
     return;
   }
 
-  if (amplitude < 0.0f)
-    amplitude = 0.0f;
-  if (amplitude > 1.0f)
-    amplitude = 1.0f;
-
+  amplitude = clampUnit(amplitude);
   const uint32_t totalSamples = (sampleRate_ * durationMs) / 1000;
   int16_t buffer[kChunkSamples];
 
@@ -46,5 +50,29 @@ void AudioPlayer::playTestTone(float frequencyHz, uint32_t durationMs,
       ++sampleIndex;
     }
     i2s_.write(buffer, count * sizeof(int16_t));
+  }
+}
+
+void AudioPlayer::playPcm(const int16_t *samples, size_t sampleCount) {
+  if (!initialized_ || samples == nullptr || sampleCount == 0) {
+    return;
+  }
+
+  int16_t buffer[kChunkSamples];
+  size_t offset = 0;
+
+  while (offset < sampleCount) {
+    size_t count = sampleCount - offset;
+    if (count > kChunkSamples) {
+      count = kChunkSamples;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      buffer[i] = static_cast<int16_t>(static_cast<float>(samples[offset + i]) *
+                                       volume_);
+    }
+
+    i2s_.write(buffer, count * sizeof(int16_t));
+    offset += count;
   }
 }

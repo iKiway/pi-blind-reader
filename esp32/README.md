@@ -36,17 +36,17 @@ Das Projekt wird mit **PlatformIO** und dem **Arduino-Framework (ESP32 Core 3.x)
 | `I2S_BCLK` | `GPIO 41` |
 | `I2S_LRCLK` | `GPIO 42` |
 
-### Kamera (OV5640, DVP 8-Bit)
+### Kamera (OV5640, DVP 8-Bit, laut `platine_v1.net`)
 | Signal | GPIO | Signal | GPIO |
 | :--- | :--- | :--- | :--- |
-| `XCLK` | `GPIO 15` | `Y2` (`D0`) | `GPIO 11` |
-| `PCLK` | `GPIO 13` | `Y3` (`D1`) | `GPIO 9` |
-| `VSYNC` | `GPIO 6` | `Y4` (`D2`) | `GPIO 8` |
-| `HREF` | `GPIO 7` | `Y5` (`D3`) | `GPIO 10` |
-| `SIOD` (`SDA`) | `GPIO 4` | `Y6` (`D4`) | `GPIO 12` |
-| `SIOC` (`SCL`) | `GPIO 5` | `Y7` (`D5`) | `GPIO 18` |
-| `RESET` | `GPIO 14` | `Y8` (`D6`) | `GPIO 17` |
-| `PWDN` | `-1` (nicht belegt) | `Y9` (`D7`) | `GPIO 16` |
+| `XCLK` | `GPIO 5` | `Y2` (`D0`) | `GPIO 11` |
+| `PCLK` | `GPIO 10` | `Y3` (`D1`) | `GPIO 12` |
+| `VSYNC` | `GPIO 6` | `Y4` (`D2`) | `GPIO 13` |
+| `HREF` | `GPIO 7` | `Y5` (`D3`) | `GPIO 14` |
+| `SIOD` (`SDA`) | `GPIO 8` | `Y6` (`D4`) | `GPIO 15` |
+| `SIOC` (`SCL`) | `GPIO 9` | `Y7` (`D5`) | `GPIO 16` |
+| `RESET` | `GPIO 21` | `Y8` (`D6`) | `GPIO 17` |
+| `PWDN` | `GPIO 4` | `Y9` (`D7`) | `GPIO 18` |
 
 ### Externe Taster (`J4`, 6-polige Stiftleiste)
 Anschlussleiste für externe Bedientaster gegen `GND` (laut Netzplan `platine_v1.net` 5 Taster-Leitungen + `GND`):
