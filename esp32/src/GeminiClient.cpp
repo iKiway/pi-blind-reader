@@ -107,6 +107,45 @@ private:
   size_t pos_ = 0;
 };
 
+bool parseHex4(const char *p, uint32_t &outVal) {
+  uint32_t val = 0;
+  for (int i = 0; i < 4; ++i) {
+    const char c = p[i];
+    if (c == '\0')
+      return false;
+    val <<= 4;
+    if (c >= '0' && c <= '9') {
+      val |= static_cast<uint32_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      val |= static_cast<uint32_t>(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      val |= static_cast<uint32_t>(c - 'A' + 10);
+    } else {
+      return false;
+    }
+  }
+  outVal = val;
+  return true;
+}
+
+void appendUtf8(uint32_t cp, String &out) {
+  if (cp <= 0x7F) {
+    out += static_cast<char>(cp);
+  } else if (cp <= 0x7FF) {
+    out += static_cast<char>(0xC0 | ((cp >> 6) & 0x1F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  } else if (cp <= 0xFFFF) {
+    out += static_cast<char>(0xE0 | ((cp >> 12) & 0x0F));
+    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  } else if (cp <= 0x10FFFF) {
+    out += static_cast<char>(0xF0 | ((cp >> 18) & 0x07));
+    out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  }
+}
+
 bool extractFirstJsonText(const char *json, String &outText) {
   const char *key = "\"text\"";
   const char *pos = std::strstr(json, key);
@@ -128,6 +167,21 @@ bool extractFirstJsonText(const char *json, String &outText) {
         // ignorieren
       } else if (*p == 't') {
         outText += ' ';
+      } else if (*p == 'u') {
+        uint32_t cp = 0;
+        if (parseHex4(p + 1, cp)) {
+          p += 4;
+          if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u') {
+            uint32_t low = 0;
+            if (parseHex4(p + 3, low) && low >= 0xDC00 && low <= 0xDFFF) {
+              cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+              p += 6;
+            }
+          }
+          appendUtf8(cp, outText);
+        } else {
+          outText += *p;
+        }
       } else {
         outText += *p;
       }

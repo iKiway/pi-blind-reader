@@ -18,13 +18,24 @@ namespace {
 constexpr size_t kMaxJsonBytes    = 512 * 1024; // 512 KB im PSRAM (reicht fuer ~2 Min. MP3!)
 constexpr size_t kFirstChunkChars = 200;        // schneller Start
 constexpr size_t kMaxChunkChars   = 500;        // MP3 ist ~8x kleiner -> groessere Abschnitte
+constexpr size_t kMp3FeedBytes    = 256;        // kleine Slices fuer sofortigen Abbruch
 constexpr uint32_t kPrefetchStack = 12288;      // genug Stack fuer TLS/HTTPS
 constexpr uint32_t kSampleRateHz  = 16000;
 
-AudioPlayer* gActivePlayer = nullptr;
-bool gLoggedFormat         = false;
+AudioPlayer* gActivePlayer           = nullptr;
+TtsClient::TickCallback gActiveTick  = nullptr;
+std::atomic<bool>* gActiveCancelFlag = nullptr;
+bool gLoggedFormat                   = false;
 
 void mp3DataCallback(MP3FrameInfo& info, int16_t* pcmBuffer, size_t len, void*) {
+    if (gActiveTick != nullptr) {
+        gActiveTick();
+    }
+
+    if (gActiveCancelFlag != nullptr && gActiveCancelFlag->load()) {
+        return;
+    }
+
     if (gActivePlayer == nullptr || pcmBuffer == nullptr || len == 0) {
         return;
     }
@@ -91,6 +102,7 @@ struct PrefetchContext {
     const std::vector<String>* chunks;
     QueueHandle_t queue;
     SemaphoreHandle_t doneSem;
+    std::atomic<bool>* cancelFlag;
 };
 
 String escapeJson(const char* input) {
@@ -112,6 +124,19 @@ String escapeJson(const char* input) {
     return out;
 }
 
+const char* standardVoiceForLanguage(const char* languageCode) {
+    if (languageCode == nullptr) {
+        return "de-DE-Standard-A";
+    }
+    if (std::strcmp(languageCode, "el-GR") == 0) {
+        return "el-GR-Standard-A";
+    }
+    if (std::strcmp(languageCode, "de-DE") == 0) {
+        return "de-DE-Standard-A";
+    }
+    return nullptr;
+}
+
 bool fetchChunkToMp3(const char* apiKey, const char* text, const char* languageCode, Mp3Clip& out) {
     out = {};
 
@@ -130,10 +155,18 @@ bool fetchChunkToMp3(const char* apiKey, const char* text, const char* languageC
     http.setTimeout(25000);
     http.addHeader("Content-Type", "application/json");
 
+    const char* effectiveLang = (languageCode != nullptr) ? languageCode : "de-DE";
+    const char* voiceName     = standardVoiceForLanguage(effectiveLang);
+
     String payload = "{";
     payload += "\"input\":{\"text\":\"" + escapeJson(text) + "\"},";
-    payload += "\"voice\":{\"languageCode\":\"" + String(languageCode) +
-               "\",\"ssmlGender\":\"NEUTRAL\"},";
+    payload += "\"voice\":{\"languageCode\":\"" + String(effectiveLang) + "\"";
+    if (voiceName != nullptr) {
+        payload += ",\"name\":\"" + String(voiceName) + "\"";
+    } else {
+        payload += ",\"ssmlGender\":\"NEUTRAL\"";
+    }
+    payload += "},";
     payload += "\"audioConfig\":{\"audioEncoding\":\"MP3\","
                "\"sampleRateHertz\":" + String(kSampleRateHz) + "}";
     payload += "}";
@@ -220,10 +253,23 @@ bool fetchChunkToMp3(const char* apiKey, const char* text, const char* languageC
     return true;
 }
 
+void drainQueue(QueueHandle_t queue) {
+    Mp3Clip pending;
+    while (xQueueReceive(queue, &pending, 0) == pdTRUE) {
+        if (pending.mp3Buf != nullptr) {
+            free(pending.mp3Buf);
+        }
+    }
+}
+
 void prefetchTaskFn(void* arg) {
     auto* ctx = static_cast<PrefetchContext*>(arg);
 
     for (size_t i = 0; i < ctx->chunks->size(); ++i) {
+        if (ctx->cancelFlag->load()) {
+            break;
+        }
+
         const String& chunk = (*ctx->chunks)[i];
         Serial.printf("TTS: Lade Abschnitt %u/%u im Hintergrund (%u Zeichen)...\n",
                       static_cast<unsigned>(i + 1),
@@ -232,16 +278,36 @@ void prefetchTaskFn(void* arg) {
 
         Mp3Clip clip;
         fetchChunkToMp3(ctx->apiKey, chunk.c_str(), ctx->languageCode, clip);
-        xQueueSend(ctx->queue, &clip, portMAX_DELAY);
+
+        bool sent = false;
+        while (!ctx->cancelFlag->load()) {
+            if (xQueueSend(ctx->queue, &clip, pdMS_TO_TICKS(50)) == pdTRUE) {
+                sent = true;
+                break;
+            }
+        }
+
+        if (!sent) {
+            if (clip.mp3Buf != nullptr) {
+                free(clip.mp3Buf);
+            }
+            break;
+        }
 
         if (!clip.ok) {
             break;
         }
     }
 
-    Mp3Clip endClip;
-    endClip.isEnd = true;
-    xQueueSend(ctx->queue, &endClip, portMAX_DELAY);
+    if (!ctx->cancelFlag->load()) {
+        Mp3Clip endClip;
+        endClip.isEnd = true;
+        while (!ctx->cancelFlag->load()) {
+            if (xQueueSend(ctx->queue, &endClip, pdMS_TO_TICKS(50)) == pdTRUE) {
+                break;
+            }
+        }
+    }
 
     xSemaphoreGive(ctx->doneSem);
     vTaskDelete(nullptr);
@@ -261,7 +327,7 @@ size_t findSplitPos(const char* text, size_t remaining, size_t maxLen) {
         if (c == ' ' || c == '\n' || c == '\t') {
             lastSpace = i + 1;
         }
-        if ((c == '.' || c == '!' || c == '?') &&
+        if ((c == '.' || c == '!' || c == '?' || c == ';') &&
             (i + 1 >= maxLen || text[i + 1] == ' ' || text[i + 1] == '\n')) {
             lastSentenceEnd = i + 1;
         }
@@ -269,7 +335,13 @@ size_t findSplitPos(const char* text, size_t remaining, size_t maxLen) {
 
     if (lastSentenceEnd > 0) return lastSentenceEnd;
     if (lastSpace > 0) return lastSpace;
-    return maxLen;
+
+    // Nicht mitten in einem mehrbytigen UTF-8-Zeichen (z. B. Griechisch) trennen
+    size_t split = maxLen;
+    while (split > 0 && (static_cast<uint8_t>(text[split]) & 0xC0) == 0x80) {
+        --split;
+    }
+    return (split > 0) ? split : maxLen;
 }
 
 std::vector<String> splitIntoChunks(const char* text, size_t firstMaxLen, size_t maxLen) {
@@ -307,7 +379,14 @@ std::vector<String> splitIntoChunks(const char* text, size_t firstMaxLen, size_t
 
 TtsClient::TtsClient(const char* apiKey) : apiKey_(apiKey) {}
 
-bool TtsClient::speak(const char* text, AudioPlayer& player, const char* languageCode) {
+void TtsClient::cancel() { cancelRequested_.store(true); }
+
+bool TtsClient::wasCancelled() const { return cancelRequested_.load(); }
+
+bool TtsClient::speak(const char* text, AudioPlayer& player, const char* languageCode,
+                      TickCallback onTick) {
+    cancelRequested_.store(false);
+
     if (apiKey_ == nullptr || text == nullptr) {
         Serial.println("TTS: API-Key oder Text ist null");
         return false;
@@ -327,7 +406,7 @@ bool TtsClient::speak(const char* text, AudioPlayer& player, const char* languag
         return false;
     }
 
-    PrefetchContext ctx = {apiKey_, languageCode, &chunks, queue, doneSem};
+    PrefetchContext ctx = {apiKey_, languageCode, &chunks, queue, doneSem, &cancelRequested_};
 
     const BaseType_t created = xTaskCreatePinnedToCore(
         prefetchTaskFn,
@@ -346,17 +425,24 @@ bool TtsClient::speak(const char* text, AudioPlayer& player, const char* languag
         return false;
     }
 
-    gActivePlayer = &player;
-    gLoggedFormat = false;
+    gActivePlayer     = &player;
+    gActiveTick       = onTick;
+    gActiveCancelFlag = &cancelRequested_;
+    gLoggedFormat     = false;
     libhelix::MP3DecoderHelix mp3(mp3DataCallback);
 
     bool allOk = true;
     int played = 0;
 
-    while (true) {
+    while (!cancelRequested_.load()) {
         Mp3Clip clip;
-        if (xQueueReceive(queue, &clip, portMAX_DELAY) != pdTRUE) {
-            allOk = false;
+        while (!cancelRequested_.load() &&
+               xQueueReceive(queue, &clip, pdMS_TO_TICKS(20)) != pdTRUE) {
+            if (onTick != nullptr) {
+                onTick();
+            }
+        }
+        if (cancelRequested_.load()) {
             break;
         }
         if (clip.isEnd) {
@@ -374,17 +460,35 @@ bool TtsClient::speak(const char* text, AudioPlayer& player, const char* languag
                       static_cast<unsigned>(clip.mp3Len));
 
         mp3.begin();
-        mp3.write(clip.mp3Buf, clip.mp3Len);
+        size_t mp3Offset = 0;
+        while (mp3Offset < clip.mp3Len && !cancelRequested_.load()) {
+            size_t feed = clip.mp3Len - mp3Offset;
+            if (feed > kMp3FeedBytes) {
+                feed = kMp3FeedBytes;
+            }
+            mp3.write(clip.mp3Buf + mp3Offset, feed);
+            mp3Offset += feed;
+            if (onTick != nullptr && !cancelRequested_.load()) {
+                onTick();
+            }
+        }
         mp3.end();
 
         free(clip.mp3Buf);
     }
 
-    gActivePlayer = nullptr;
+    gActiveTick       = nullptr;
+    gActiveCancelFlag = nullptr;
+    gActivePlayer     = nullptr;
 
-    xSemaphoreTake(doneSem, portMAX_DELAY);
+    // Queue leeren, waehrend der Prefetch-Task sauber beendet wird
+    while (xSemaphoreTake(doneSem, pdMS_TO_TICKS(50)) != pdTRUE) {
+        drainQueue(queue);
+    }
+    drainQueue(queue);
+
     vSemaphoreDelete(doneSem);
     vQueueDelete(queue);
 
-    return allOk && (played > 0);
+    return !cancelRequested_.load() && allOk && (played > 0);
 }

@@ -27,6 +27,8 @@ bool AudioPlayer::begin(uint32_t sampleRate) {
 
 void AudioPlayer::setVolume(float volume) { volume_ = clampUnit(volume); }
 
+float AudioPlayer::getVolume() const { return volume_; }
+
 void AudioPlayer::playTestTone(float frequencyHz, uint32_t durationMs,
                                float amplitude) {
   if (!initialized_) {
